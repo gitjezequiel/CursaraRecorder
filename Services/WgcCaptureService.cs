@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Windows.Foundation;
 using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX;
 using Windows.Graphics.DirectX.Direct3D11;
@@ -229,31 +230,14 @@ public sealed class WgcCaptureService : IDisposable
             using var bmpBuffer = bgraSource.LockBuffer(BitmapBufferAccessMode.Read);
             using var reference = bmpBuffer.CreateReference();
 
-            unsafe
+            var plane  = bmpBuffer.GetPlaneDescription(0);
+            byte[]? pixels = GetPixelsViaVtable(reference, plane.Stride,
+                                                bgraSource.PixelWidth, bgraSource.PixelHeight);
+
+            if (pixels != null && !IsBlankFrame(pixels))
             {
-                var byteAccessGuid = new Guid("5B0D3235-4DBA-4D44-865E-8F1D0E4FD04D");
-                IntPtr nativeRef = ((WinRT.IWinRTObject)reference).NativeObject.ThisPtr;
-                int hr = Marshal.QueryInterface(nativeRef, ref byteAccessGuid, out IntPtr byteAccessPtr);
-                if (hr != 0 || byteAccessPtr == IntPtr.Zero) return;
-
-                try
-                {
-                    var byteAccess = (IMemoryBufferByteAccess)Marshal.GetObjectForIUnknown(byteAccessPtr);
-                    byteAccess.GetBuffer(out byte* ptr, out uint _);
-
-                    var plane  = bmpBuffer.GetPlaneDescription(0);
-                    byte[]? pixels = CropRegion(
-                        (IntPtr)ptr, plane.Stride,
-                        bgraSource.PixelWidth, bgraSource.PixelHeight);
-
-                    if (pixels != null && !IsBlankFrame(pixels))
-                    {
-                        lock (_frameLock) { _latestFrame = pixels; }
-                        // Mark WGC as active so the fallback timer stays idle
-                        Interlocked.Exchange(ref _lastWgcFrameTick, Environment.TickCount64);
-                    }
-                }
-                finally { Marshal.Release(byteAccessPtr); }
+                lock (_frameLock) { _latestFrame = pixels; }
+                Interlocked.Exchange(ref _lastWgcFrameTick, Environment.TickCount64);
             }
 
             if (bgraSource != bitmap) bgraSource.Dispose();
@@ -275,6 +259,31 @@ public sealed class WgcCaptureService : IDisposable
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    // CsWinRT wraps every COM pointer returned by Marshal.GetObjectForIUnknown as
+    // IInspectable, making a managed cast to IMemoryBufferByteAccess always fail.
+    // This method QIs for the raw COM pointer and invokes GetBuffer directly via the
+    // IUnknown vtable (slot 3), which is safe and avoids all managed-wrapper issues.
+    private unsafe byte[]? GetPixelsViaVtable(
+        Windows.Foundation.IMemoryBufferReference reference,
+        int stride, int width, int height)
+    {
+        var guid = new Guid("5B0D3235-4DBA-4D44-865E-8F1D0E4FD04D");
+        IntPtr nativeRef = ((WinRT.IWinRTObject)reference).NativeObject.ThisPtr;
+        int hr = Marshal.QueryInterface(nativeRef, ref guid, out IntPtr comPtr);
+        if (hr != 0 || comPtr == IntPtr.Zero) return null;
+        try
+        {
+            void** vtbl = *(void***)comPtr.ToPointer();
+            // vtbl[3] = GetBuffer(BYTE** value, UINT32* capacity) : HRESULT
+            var getBuffer = (delegate* unmanaged[Stdcall]<nint, byte**, uint*, int>)vtbl[3];
+            byte* pixels = null;
+            uint  cap    = 0;
+            if (getBuffer(comPtr, &pixels, &cap) != 0) return null;
+            return CropRegion((IntPtr)pixels, stride, width, height);
+        }
+        finally { Marshal.Release(comPtr); }
+    }
 
     // Returns true if all sampled pixels are pure gray (R≈G≈B), indicating
     // a blank DWM surface rather than real window content.
