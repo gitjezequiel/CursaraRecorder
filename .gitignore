@@ -1,0 +1,33 @@
+# Build output
+bin/
+obj/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# NuGet
+*.nupkg
+*.snupkg
+packages/
+project.lock.json
+project.fragment.lock.json
+artifacts/
+
+# FFmpeg binary — descarga desde https://www.gyan.dev/ffmpeg/builds/
+# y coloca ffmpeg.exe junto al .exe compilado (bin/Release/...)
+ffmpeg.exe
+
+# Logs de diagnóstico locales
+*.log
+
+# Rider / JetBrains
+.idea/
+*.DotSettings.user
+
+# OS
+Thumbs.db
+.DS_Store
