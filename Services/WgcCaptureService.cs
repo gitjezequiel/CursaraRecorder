@@ -181,7 +181,9 @@ public sealed class WgcCaptureService : IDisposable
                         (IntPtr)ptr, plane.Stride,
                         bgraSource.PixelWidth, bgraSource.PixelHeight);
 
-                    if (pixels != null)
+                    // Skip blank/gray frames (window occluded or not rendering).
+                    // Keep _latestFrame unchanged so the encoder repeats the last good frame.
+                    if (pixels != null && !IsBlankFrame(pixels))
                         lock (_frameLock) { _latestFrame = pixels; }
                 }
                 finally
@@ -208,6 +210,21 @@ public sealed class WgcCaptureService : IDisposable
             }
             catch { }
         }
+    }
+
+    // Samples 32 pixels spread across the frame. If every sampled pixel is pure gray
+    // (R≈G≈B within ±6), the frame is considered blank — WGC delivers these when the
+    // captured window is occluded and its GPU surface stops being updated.
+    private static bool IsBlankFrame(byte[] pixels)
+    {
+        if (pixels.Length < 16) return false;
+        int step = Math.Max(4, (pixels.Length / 4 / 32) * 4); // stride between sampled pixels
+        for (int i = 0; i < pixels.Length - 4; i += step)
+        {
+            byte b = pixels[i], g = pixels[i + 1], r = pixels[i + 2];
+            if (Math.Abs(r - g) > 6 || Math.Abs(r - b) > 6) return false;
+        }
+        return true;
     }
 
     private unsafe byte[]? CropRegion(IntPtr dataPtr, int rowPitch, int winW, int winH)
