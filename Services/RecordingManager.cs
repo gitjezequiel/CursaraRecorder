@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using CursaraRecorder.Models;
+using Debug = System.Diagnostics.Debug;
 
 namespace CursaraRecorder.Services;
 
@@ -21,9 +22,13 @@ public sealed class RecordingManager : IDisposable
     public TimeSpan Elapsed => _elapsed.Elapsed;
     public string? OutputFilePath { get; private set; }
 
-    // Eventos para que la UI se actualice
-    public event Action<TimeSpan>? ElapsedTick;   // cada ~500 ms
-    public event Action<string>? RecordingStopped; // string = ruta del archivo
+    // Diagnostics
+    public int  DroppedFrames  => _capture.DroppedFrames;
+    public int  TotalFrames    => _capture.TotalFrames;
+    public bool WindowMinimized => _capture.IsWindowMinimized;
+
+    public event Action<TimeSpan>? ElapsedTick;
+    public event Action<string>? RecordingStopped;
     public event Action<string>? ErrorOccurred;
 
     public void Start(WindowInfo window, CaptureRegion region, RecordingSettings settings)
@@ -68,11 +73,20 @@ public sealed class RecordingManager : IDisposable
                         // null = WGC aún no entregó el primer frame, es normal al inicio
                     }
 
-                    // Notificar tiempo cada ~500ms
+                    // Notificar tiempo y diagnósticos cada ~500ms
                     if (tickTimer.ElapsedMilliseconds >= 500)
                     {
                         tickTimer.Restart();
                         ElapsedTick?.Invoke(_elapsed.Elapsed);
+
+                        // Diagnóstico: loguear si hay frames perdidos
+                        int dropped = _capture.DroppedFrames;
+                        int total   = _capture.TotalFrames;
+                        if (dropped > 0)
+                            Debug.WriteLine($"[Rec] frames: {total} total, {dropped} dropped ({dropped * 100 / Math.Max(1, total)}%)");
+
+                        if (_capture.IsWindowMinimized)
+                            Debug.WriteLine("[Rec] ventana minimizada — esperando frames...");
 
                         // Comprobar duración máxima
                         if (maxDuration.HasValue && _elapsed.Elapsed >= maxDuration.Value)
