@@ -31,7 +31,7 @@ public sealed class RecordingManager : IDisposable
         if (State != RecordingState.Idle)
             throw new InvalidOperationException("La grabación ya está activa.");
 
-        _capture.Configure(window.Handle, region);
+        _capture.Configure(window.Handle, region, settings.Fps);
         _capture.ErrorOccurred += msg => ErrorOccurred?.Invoke(msg);
         _capture.Start();                                 // inicia WGC
 

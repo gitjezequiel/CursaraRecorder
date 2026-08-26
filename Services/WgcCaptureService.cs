@@ -1,5 +1,8 @@
 using System;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX;
 using Windows.Graphics.DirectX.Direct3D11;
@@ -9,25 +12,16 @@ using CursaraRecorder.Models;
 
 namespace CursaraRecorder.Services;
 
-/// <summary>
-/// Captura con Windows Graphics Capture API.
-/// Usa SoftwareBitmap.CreateCopyFromSurfaceAsync para GPU→CPU, que maneja
-/// la sincronización de texturas compartidas correctamente.
-/// </summary>
 public sealed class WgcCaptureService : IDisposable
 {
-    // ── IMemoryBufferByteAccess: acceso a bytes crudos de BitmapBuffer ──────
-    [ComImport]
-    [Guid("5B0D3235-4DBA-4D44-865E-8F1D0E4FD04D")]
+    // ── COM interfaces ────────────────────────────────────────────────────────
+
+    [ComImport, Guid("5B0D3235-4DBA-4D44-865E-8F1D0E4FD04D")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private unsafe interface IMemoryBufferByteAccess
-    {
-        void GetBuffer(out byte* buffer, out uint capacity);
-    }
+    { void GetBuffer(out byte* buffer, out uint capacity); }
 
-    // ── IGraphicsCaptureItemInterop: crear GraphicsCaptureItem desde HWND ──
-    [ComImport]
-    [Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")]
+    [ComImport, Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IGraphicsCaptureItemInterop
     {
@@ -35,35 +29,52 @@ public sealed class WgcCaptureService : IDisposable
         IntPtr CreateForMonitor(IntPtr monitor, ref Guid iid);
     }
 
+    // ── Win32 ─────────────────────────────────────────────────────────────────
+
     [DllImport("d3d11.dll", ExactSpelling = true)]
-    private static extern int CreateDirect3D11DeviceFromDXGIDevice(
-        IntPtr dxgiDevice, out IntPtr ppDevice);
+    private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr ppDevice);
 
     [DllImport("api-ms-win-core-winrt-l1-1-0.dll", CallingConvention = CallingConvention.StdCall)]
-    private static extern int RoGetActivationFactory(
-        IntPtr classId, ref Guid iid, out IntPtr factory);
+    private static extern int RoGetActivationFactory(IntPtr classId, ref Guid iid, out IntPtr factory);
 
     [DllImport("api-ms-win-core-winrt-string-l1-1-0.dll", CallingConvention = CallingConvention.StdCall)]
-    private static extern int WindowsCreateString(
-        [MarshalAs(UnmanagedType.LPWStr)] string s, int len, out IntPtr hstring);
+    private static extern int WindowsCreateString([MarshalAs(UnmanagedType.LPWStr)] string s, int len, out IntPtr hstring);
 
     [DllImport("api-ms-win-core-winrt-string-l1-1-0.dll", CallingConvention = CallingConvention.StdCall)]
     private static extern int WindowsDeleteString(IntPtr hstring);
 
-    private static readonly Guid s_captureItemIid =
-        new("79C3F95B-31F7-4EC2-A464-632EF5D30760"); // IGraphicsCaptureItem
+    // PrintWindow with PW_RENDERFULLCONTENT forces the target window to render
+    // its DirectX surface into an HDC, even when the window is fully occluded.
+    [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint nFlags);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out RECT lpRect);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    private const uint PW_RENDERFULLCONTENT = 2;
+
+    private static readonly Guid s_captureItemIid = new("79C3F95B-31F7-4EC2-A464-632EF5D30760");
 
     // ── Recursos ─────────────────────────────────────────────────────────────
-    private SharpDX.Direct3D11.Device? _d3dDevice;
-    private IDirect3DDevice?           _winrtDevice;
 
+    private SharpDX.Direct3D11.Device? _d3dDevice;
+    private IDirect3DDevice?            _winrtDevice;
     private GraphicsCaptureItem?        _captureItem;
     private Direct3D11CaptureFramePool? _framePool;
     private GraphicsCaptureSession?     _session;
 
-    private byte[]?      _latestFrame;
-    private readonly object _frameLock = new();
+    private byte[]?           _latestFrame;
+    private readonly object   _frameLock = new();
     private static readonly object s_logLock = new();
+
+    // Fallback: cuando WGC deja de entregar frames (ventana tapada/suspendida),
+    // un timer invoca PrintWindow para forzar al proceso a renderizar.
+    private IntPtr _captureHwnd;
+    private long   _lastWgcFrameTick;    // Environment.TickCount64 del último frame WGC válido
+    private int    _fallbackIntervalMs;  // = 1000/fps
+    private System.Threading.Timer? _fallbackTimer;
+    private int    _fallbackBusy;        // Interlocked flag — evita llamadas PrintWindow concurrentes
 
     private CaptureRegion _region = new();
     private bool          _disposed;
@@ -73,11 +84,13 @@ public sealed class WgcCaptureService : IDisposable
 
     public event Action<string>? ErrorOccurred;
 
-    // ── Inicialización ───────────────────────────────────────────────────────
+    // ── Inicialización ────────────────────────────────────────────────────────
 
-    public void Configure(IntPtr windowHandle, CaptureRegion region)
+    public void Configure(IntPtr windowHandle, CaptureRegion region, int fps = 30)
     {
-        _region = region;
+        _region             = region;
+        _captureHwnd        = windowHandle;
+        _fallbackIntervalMs = 1000 / fps;
         InitD3D();
         InitCapture(windowHandle);
     }
@@ -113,26 +126,31 @@ public sealed class WgcCaptureService : IDisposable
         Marshal.Release(itemPtr);
 
         var sz = _captureItem.Size;
-
         _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
-            _winrtDevice!,
-            DirectXPixelFormat.B8G8R8A8UIntNormalized,
-            2,
-            sz);
-
+            _winrtDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, sz);
         _framePool.FrameArrived += OnFrameArrived;
         _session = _framePool.CreateCaptureSession(_captureItem);
-        try { _session.IsCursorCaptureEnabled = false; } catch { /* < Win10 2004 */ }
+        try { _session.IsCursorCaptureEnabled = false; } catch { }
     }
 
-    // ── Control ──────────────────────────────────────────────────────────────
+    // ── Control ───────────────────────────────────────────────────────────────
 
-    public void Start() => _session?.StartCapture();
+    public void Start()
+    {
+        _lastWgcFrameTick = Environment.TickCount64;
+        _session?.StartCapture();
+
+        // Fallback timer: fires every frame interval.
+        // After 3 missed WGC frames it kicks in with PrintWindow.
+        _fallbackTimer = new System.Threading.Timer(FallbackTimerCallback, null,
+            _fallbackIntervalMs * 3, _fallbackIntervalMs);
+    }
 
     public void Stop()
     {
-        _session?.Dispose();   _session   = null;
-        _framePool?.Dispose(); _framePool = null;
+        _fallbackTimer?.Dispose(); _fallbackTimer = null;
+        _session?.Dispose();       _session       = null;
+        _framePool?.Dispose();     _framePool     = null;
     }
 
     public byte[]? CaptureFrame()
@@ -140,7 +158,59 @@ public sealed class WgcCaptureService : IDisposable
         lock (_frameLock) return _latestFrame;
     }
 
-    // ── Llegada de frames ────────────────────────────────────────────────────
+    // ── Fallback: PrintWindow ─────────────────────────────────────────────────
+
+    private void FallbackTimerCallback(object? state)
+    {
+        // Only fire if WGC has been silent for ≥ 3 frame intervals
+        long silenceMs = Environment.TickCount64 - Interlocked.Read(ref _lastWgcFrameTick);
+        if (silenceMs < _fallbackIntervalMs * 3) return;
+
+        // Prevent concurrent PrintWindow calls (it's blocking)
+        if (Interlocked.CompareExchange(ref _fallbackBusy, 1, 0) != 0) return;
+        try { TryPrintWindowCapture(); }
+        finally { Interlocked.Exchange(ref _fallbackBusy, 0); }
+    }
+
+    private void TryPrintWindowCapture()
+    {
+        if (_captureHwnd == IntPtr.Zero) return;
+        if (IsIconic(_captureHwnd)) return; // minimized — PrintWindow unreliable
+
+        if (!GetClientRect(_captureHwnd, out RECT r)) return;
+        int w = r.Right  - r.Left;
+        int h = r.Bottom - r.Top;
+        if (w < 2 || h < 2) return;
+
+        try
+        {
+            using var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                IntPtr hdc = g.GetHdc();
+                try { PrintWindow(_captureHwnd, hdc, PW_RENDERFULLCONTENT); }
+                finally { g.ReleaseHdc(hdc); }
+            }
+
+            var data = bmp.LockBits(
+                new Rectangle(0, 0, w, h),
+                ImageLockMode.ReadOnly,
+                PixelFormat.Format32bppArgb);
+            try
+            {
+                byte[]? pixels = CropRegion(data.Scan0, data.Stride, w, h);
+                if (pixels != null && !IsBlankFrame(pixels))
+                    lock (_frameLock) { _latestFrame = pixels; }
+            }
+            finally { bmp.UnlockBits(data); }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[PrintWindow] {ex.Message}");
+        }
+    }
+
+    // ── Llegada de frames WGC ─────────────────────────────────────────────────
 
     private async void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
@@ -149,12 +219,9 @@ public sealed class WgcCaptureService : IDisposable
             using var frame = sender.TryGetNextFrame();
             if (frame == null) return;
 
-            // SoftwareBitmap maneja la sincronización GPU→CPU de texturas compartidas (DWM→app)
-            // correctamente, a diferencia de CopyResource que ve datos sin sincronizar.
             using var bitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface);
             if (bitmap == null) return;
 
-            // Asegurar formato BGRA8 (que es lo que espera FFmpeg con -pixel_format bgra)
             SoftwareBitmap bgraSource = bitmap.BitmapPixelFormat == BitmapPixelFormat.Bgra8
                 ? bitmap
                 : SoftwareBitmap.Convert(bitmap, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
@@ -164,32 +231,29 @@ public sealed class WgcCaptureService : IDisposable
 
             unsafe
             {
-                // reference is a WinRT managed wrapper (IInspectable); direct C# cast to a
-                // [ComImport] interface fails. Must QI through the native pointer instead.
                 var byteAccessGuid = new Guid("5B0D3235-4DBA-4D44-865E-8F1D0E4FD04D");
                 IntPtr nativeRef = ((WinRT.IWinRTObject)reference).NativeObject.ThisPtr;
-                int hr2 = Marshal.QueryInterface(nativeRef, ref byteAccessGuid, out IntPtr byteAccessPtr);
-                if (hr2 != 0 || byteAccessPtr == IntPtr.Zero) return; // can't access bytes, skip frame
+                int hr = Marshal.QueryInterface(nativeRef, ref byteAccessGuid, out IntPtr byteAccessPtr);
+                if (hr != 0 || byteAccessPtr == IntPtr.Zero) return;
 
                 try
                 {
                     var byteAccess = (IMemoryBufferByteAccess)Marshal.GetObjectForIUnknown(byteAccessPtr);
                     byteAccess.GetBuffer(out byte* ptr, out uint _);
 
-                    var plane = bmpBuffer.GetPlaneDescription(0);
+                    var plane  = bmpBuffer.GetPlaneDescription(0);
                     byte[]? pixels = CropRegion(
                         (IntPtr)ptr, plane.Stride,
                         bgraSource.PixelWidth, bgraSource.PixelHeight);
 
-                    // Skip blank/gray frames (window occluded or not rendering).
-                    // Keep _latestFrame unchanged so the encoder repeats the last good frame.
                     if (pixels != null && !IsBlankFrame(pixels))
+                    {
                         lock (_frameLock) { _latestFrame = pixels; }
+                        // Mark WGC as active so the fallback timer stays idle
+                        Interlocked.Exchange(ref _lastWgcFrameTick, Environment.TickCount64);
+                    }
                 }
-                finally
-                {
-                    Marshal.Release(byteAccessPtr);
-                }
+                finally { Marshal.Release(byteAccessPtr); }
             }
 
             if (bgraSource != bitmap) bgraSource.Dispose();
@@ -197,8 +261,6 @@ public sealed class WgcCaptureService : IDisposable
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"[WGC] {ex.Message}");
-            // Lock prevents concurrent AppendAllText from colliding (30fps → 30 concurrent writers)
-            // which would itself throw IOException and crash this async void handler.
             try
             {
                 lock (s_logLock)
@@ -212,13 +274,14 @@ public sealed class WgcCaptureService : IDisposable
         }
     }
 
-    // Samples 32 pixels spread across the frame. If every sampled pixel is pure gray
-    // (R≈G≈B within ±6), the frame is considered blank — WGC delivers these when the
-    // captured window is occluded and its GPU surface stops being updated.
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    // Returns true if all sampled pixels are pure gray (R≈G≈B), indicating
+    // a blank DWM surface rather than real window content.
     private static bool IsBlankFrame(byte[] pixels)
     {
         if (pixels.Length < 16) return false;
-        int step = Math.Max(4, (pixels.Length / 4 / 32) * 4); // stride between sampled pixels
+        int step = Math.Max(4, (pixels.Length / 4 / 32) * 4);
         for (int i = 0; i < pixels.Length - 4; i += step)
         {
             byte b = pixels[i], g = pixels[i + 1], r = pixels[i + 2];
@@ -238,23 +301,19 @@ public sealed class WgcCaptureService : IDisposable
         if (cropW < 2 || cropH < 2) return null;
 
         byte[] result = new byte[cropW * 4 * cropH];
-        byte* src = (byte*)dataPtr.ToPointer();
+        byte*  src    = (byte*)dataPtr.ToPointer();
 
         fixed (byte* dst = result)
-        {
             for (int y = 0; y < cropH; y++)
-            {
                 System.Buffer.MemoryCopy(
                     src + (cropY + y) * rowPitch + cropX * 4,
                     dst + y * cropW * 4,
                     cropW * 4, cropW * 4);
-            }
-        }
 
         return result;
     }
 
-    // ── Dispose ──────────────────────────────────────────────────────────────
+    // ── Dispose ───────────────────────────────────────────────────────────────
 
     public void Dispose()
     {
